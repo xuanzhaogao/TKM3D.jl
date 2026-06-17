@@ -116,6 +116,7 @@ function _ltkm3dc_eval(
     eps::Real;
     compute_pot::Bool = true,
     compute_grad::Bool = false,
+    nthreads::Integer = 0,
 )
     kmax > 0 || throw(ArgumentError("kmax must be positive"))
     eps > 0 || throw(ArgumentError("eps must be positive"))
@@ -151,7 +152,7 @@ function _ltkm3dc_eval(
     trgy = Δk_y .* (vec(view(trg, 2, :)) .- cy)
     trgz = Δk_z .* (vec(view(trg, 3, :)) .- cz)
 
-    coeff = nufft3d1(srcx, srcy, srcz, complex.(q), -1, T(eps), length(kx), length(ky), length(kz))
+    coeff = nufft3d1(srcx, srcy, srcz, complex.(q), -1, T(eps), length(kx), length(ky), length(kz); nthreads = nthreads)
     if ndims(coeff) == 4 && size(coeff, 4) == 1
         coeff = dropdims(coeff; dims = 4)
     end
@@ -170,7 +171,7 @@ function _ltkm3dc_eval(
     grad = nothing
 
     if compute_pot || compute_grad
-        plan = _finufft_make_type2_plan_3d(trgx, trgy, trgz, 1, T(eps), (length(kx), length(ky), length(kz)), 1, T)
+        plan = _finufft_make_type2_plan_3d(trgx, trgy, trgz, 1, T(eps), (length(kx), length(ky), length(kz)), 1, T; nthreads = nthreads)
         try
             if compute_pot
                 pot_complex = _finufft_type2_exec_3d(plan, coeff)
@@ -181,7 +182,7 @@ function _ltkm3dc_eval(
                 grad_coeff = _spectral_gradient_coeffs_3d(coeff, kx, ky, kz)
                 FINUFFT.finufft_destroy!(plan)
                 plan = nothing
-                plan = _finufft_make_type2_plan_3d(trgx, trgy, trgz, 1, T(eps), (length(kx), length(ky), length(kz)), 3, T)
+                plan = _finufft_make_type2_plan_3d(trgx, trgy, trgz, 1, T(eps), (length(kx), length(ky), length(kz)), 3, T; nthreads = nthreads)
                 grad_complex = _finufft_type2_exec_3d(plan, grad_coeff)
                 grad = prefactor .* permutedims(real.(grad_complex))
             end
@@ -193,11 +194,22 @@ function _ltkm3dc_eval(
     return pot, grad
 end
 
+# FINUFFT thread count for the internal type-1/type-2 transforms. FINUFFT's default FFTW
+# planner (FFTW_ESTIMATE) picks a pathological multithreaded plan for the upsampled mode
+# grids at high thread counts (measured: one type-1 on a 413x375x325 grid is 0.7 s at 16
+# threads but 27.7 s at 96; a good plan execs in ~0.5 s at ANY thread count). Capping
+# FINUFFT here loses no FFT throughput and leaves the FMM (lfmm3d, a separate library) on
+# the full OpenMP pool. Override via TKM3D_FINUFFT_NTHREADS (0 = FINUFFT's omp default).
+_ltkm_default_nthreads() = (v = get(ENV, "TKM3D_FINUFFT_NTHREADS", ""); isempty(v) ? 16 : parse(Int, v))
+
 """
-    ltkm3dc(eps, sources; charges, targets=nothing, pg=0, pgt=0, kmax=nothing)
+    ltkm3dc(eps, sources; charges, targets=nothing, pg=0, pgt=0, kmax=nothing,
+            nthreads=_ltkm_default_nthreads())
 
 Continuous free-space Laplace TKM evaluator with arbitrary source points and
-preweighted quadrature masses.
+preweighted quadrature masses. `nthreads` caps the internal FINUFFT transforms
+(default 16, or env `TKM3D_FINUFFT_NTHREADS`) to avoid the FFTW high-thread-count plan
+pathology; the FMM path is unaffected.
 """
 function ltkm3dc(
     eps::Real,
@@ -207,6 +219,7 @@ function ltkm3dc(
     pg::Integer = 0,
     pgt::Integer = 0,
     kmax::Union{Nothing, Real} = nothing,
+    nthreads::Integer = _ltkm_default_nthreads(),
 )
     pg in (0, 1, 2) || throw(ArgumentError("ltkm3dc currently supports only pg = 0, 1, or 2"))
     pgt in (0, 1, 2) || throw(ArgumentError("ltkm3dc currently supports only pgt = 0, 1, or 2"))
@@ -238,6 +251,7 @@ function ltkm3dc(
             eps;
             compute_pot = (pg == 1),
             compute_grad = (pg == 2),
+            nthreads = nthreads,
         )
     end
 
@@ -252,6 +266,7 @@ function ltkm3dc(
             eps;
             compute_pot = (pgt == 1),
             compute_grad = (pgt == 2),
+            nthreads = nthreads,
         )
     elseif !isnothing(targets)
         as_3xn(targets)
